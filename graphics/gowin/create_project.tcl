@@ -30,7 +30,7 @@ add_file $cst
 add_file $sdc
 
 set_option -verilog_std sysv2017
-set_option -top_module Top
+set_option -top_module graphics_top
 set_option -output_base_name graphics
 
 run close
