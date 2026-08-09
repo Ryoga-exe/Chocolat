@@ -1,0 +1,76 @@
+/// One 2 KiB x 8 true dual-port RAM bank.
+module framebuffer_bank_2k8 (
+    wr_clk : input  'wr clock    ,
+    wr_en  : input  'wr logic    ,
+    wr_addr: input  'wr logic<11>,
+    wr_data: input  'wr logic<8> ,
+    rd_clk : input  'rd clock    ,
+    rd_addr: input  'rd logic<11>,
+    rd_data: output 'rd logic<8> ,
+) {
+    #[sv("syn_ramstyle=\"block_ram\"")]
+    var memory: 'wr logic<8> [2048];
+
+    always_ff (wr_clk) {
+        if wr_en {
+            memory[wr_addr] = wr_data;
+        }
+    }
+
+    // This is an intentional asynchronous-clock true-dual-port RAM read.
+    unsafe (cdc) {
+        always_ff (rd_clk) {
+            rd_data = memory[rd_addr];
+        }
+    }
+}
+
+/// 160 x 120 INDEX8 framebuffer, explicitly split into ten 2 KiB banks.
+module framebuffer_dp (
+    wr_clk : input  'wr clock    ,
+    wr_en  : input  'wr logic    ,
+    wr_addr: input  'wr logic<15>,
+    wr_data: input  'wr logic<8> ,
+    rd_clk : input  'rd clock    ,
+    rd_addr: input  'rd logic<15>,
+    rd_data: output 'rd logic<8> ,
+) {
+    let wr_bank  : 'wr logic<4>       = wr_addr[14:11];
+    let wr_row   : 'wr logic<11>      = wr_addr[10:0];
+    let rd_bank  : 'rd logic<4>       = rd_addr[14:11];
+    let rd_row   : 'rd logic<11>      = rd_addr[10:0];
+    var bank_data: 'rd logic<8>  [10];
+    var rd_bank_d: 'rd logic<4>      ;
+
+    for bank in 0..10 :g_bank {
+        inst u_bank: framebuffer_bank_2k8 (
+            wr_clk                             ,
+            wr_en  : wr_en && (wr_bank == bank),
+            wr_addr: wr_row                    ,
+            wr_data                            ,
+            rd_clk                             ,
+            rd_addr: rd_row                    ,
+            rd_data: bank_data[bank]           ,
+        );
+    }
+
+    always_ff (rd_clk) {
+        rd_bank_d = rd_bank;
+    }
+
+    always_comb {
+        case rd_bank_d {
+            4'd0   : rd_data = bank_data[0];
+            4'd1   : rd_data = bank_data[1];
+            4'd2   : rd_data = bank_data[2];
+            4'd3   : rd_data = bank_data[3];
+            4'd4   : rd_data = bank_data[4];
+            4'd5   : rd_data = bank_data[5];
+            4'd6   : rd_data = bank_data[6];
+            4'd7   : rd_data = bank_data[7];
+            4'd8   : rd_data = bank_data[8];
+            4'd9   : rd_data = bank_data[9];
+            default: rd_data = 8'h00;
+        }
+    }
+}

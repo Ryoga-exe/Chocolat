@@ -1,0 +1,39 @@
+module video_timing_640x480 (
+    clk         : input  clock    ,
+    rst         : input  reset    ,
+    x           : output logic<10>,
+    y           : output logic<10>,
+    active      : output logic    ,
+    hsync       : output logic    ,
+    vsync       : output logic    ,
+    vblank_start: output logic    ,
+) {
+    const H_ACTIVE: logic<10> = 10'd640;
+    const H_FRONT : logic<10> = 10'd16;
+    const H_SYNC  : logic<10> = 10'd96;
+    const H_TOTAL : logic<10> = 10'd800;
+    const V_ACTIVE: logic<10> = 10'd480;
+    const V_FRONT : logic<10> = 10'd10;
+    const V_SYNC  : logic<10> = 10'd2;
+    const V_TOTAL : logic<10> = 10'd525;
+    always_ff {
+        if_reset {
+            x = 10'd0;
+            y = 10'd0;
+        } else if x == H_TOTAL - 10'd1 {
+            x = 10'd0;
+            if y == V_TOTAL - 10'd1 {
+                y = 10'd0;
+            } else {
+                y = y + 10'd1;
+            }
+        } else {
+            x = x + 10'd1;
+        }
+    }
+
+    assign active       = (x <: H_ACTIVE) && (y <: V_ACTIVE);
+    assign hsync        = ~((x >= H_ACTIVE + H_FRONT) && (x <: H_ACTIVE + H_FRONT + H_SYNC));
+    assign vsync        = ~((y >= V_ACTIVE + V_FRONT) && (y <: V_ACTIVE + V_FRONT + V_SYNC));
+    assign vblank_start = (x == 10'd0) && (y == V_ACTIVE);
+}

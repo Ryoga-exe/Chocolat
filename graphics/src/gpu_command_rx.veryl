@@ -1,0 +1,355 @@
+/// Command decoder and framebuffer drawing engine for the Tang Nano 9K.
+module gpu_command_rx #(
+    param FRAME_W: logic<16> = 16'd160,
+    param FRAME_H: logic<16> = 16'd120,
+) (
+    clk              : input  clock    ,
+    rst              : input  reset    ,
+    link_sclk        : input  logic    ,
+    link_mosi        : input  logic    ,
+    link_cs_n        : input  logic    ,
+    back_bank        : input  logic    ,
+    pixel_we         : output logic    ,
+    pixel_bank       : output logic    ,
+    pixel_addr       : output logic<15>,
+    pixel_data       : output logic<8> ,
+    palette_we       : output logic    ,
+    palette_addr     : output logic<8> ,
+    palette_data     : output logic<24>,
+    present_toggle   : output logic    ,
+    completed_bank   : output logic    ,
+    received_frame_id: output logic<8> ,
+    draw_busy        : output logic    ,
+) {
+    const OP_CLEAR      : logic<8> = 8'h01;
+    const OP_FILL_RECT  : logic<8> = 8'h02;
+    const OP_UPLOAD_RECT: logic<8> = 8'h03;
+    const OP_SET_PALETTE: logic<8> = 8'h04;
+    const OP_PRESENT    : logic<8> = 8'h05;
+
+    enum RxState: logic<5> {
+        Magic0,
+        Magic1,
+        Opcode,
+        ClearColor,
+        XLo,
+        XHi,
+        YLo,
+        YHi,
+        WLo,
+        WHi,
+        HLo,
+        HHi,
+        RectColor,
+        UploadFormat,
+        UploadData,
+        PaletteStart,
+        PaletteCountLo,
+        PaletteCountHi,
+        PaletteData,
+        PresentId,
+        Ignore,
+    }
+
+    var packet_start: logic   ;
+    var byte_valid  : logic   ;
+    var byte_data   : logic<8>;
+
+    inst u_serial: spi_byte_rx ( clk, rst, link_sclk, link_mosi, link_cs_n, packet_start, byte_valid, byte_data );
+
+    var rx_state    : RxState   ;
+    var opcode      : logic  <8>;
+    var command_bank: logic     ;
+
+    var rect_x: logic<16>;
+    var rect_y: logic<16>;
+    var rect_w: logic<16>;
+    var rect_h: logic<16>;
+
+    var upload_dx    : logic<16>;
+    var upload_dy    : logic<16>;
+    var upload_format: logic<8> ;
+
+    var palette_index       : logic<8> ;
+    var palette_red         : logic<8> ;
+    var palette_green       : logic<8> ;
+    var palette_channel     : logic<2> ;
+    var palette_count_low   : logic<8> ;
+    var palette_entries_left: logic<16>;
+
+    var fill_busy   : logic    ;
+    var fill_bank   : logic    ;
+    var fill_start_x: logic<16>;
+    var fill_x      : logic<16>;
+    var fill_y      : logic<16>;
+    var fill_end_x  : logic<16>;
+    var fill_end_y  : logic<16>;
+    var fill_color  : logic<8> ;
+
+    let rect_sum_x : logic<17> = {1'b0, rect_x} + {1'b0, rect_w};
+    let rect_sum_y : logic<17> = {1'b0, rect_y} + {1'b0, rect_h};
+    let frame_w_ext: logic<17> = {1'b0, FRAME_W};
+    let frame_h_ext: logic<17> = {1'b0, FRAME_H};
+    var rect_clip_x: logic<16>;
+    var rect_clip_y: logic<16>;
+
+    always_comb {
+        if rect_sum_x >: frame_w_ext {
+            rect_clip_x = FRAME_W;
+        } else {
+            rect_clip_x = rect_sum_x[15:0];
+        }
+        if rect_sum_y >: frame_h_ext {
+            rect_clip_y = FRAME_H;
+        } else {
+            rect_clip_y = rect_sum_y[15:0];
+        }
+    }
+
+    assign draw_busy = fill_busy;
+
+    function framebuffer_address (
+        x: input logic<16>,
+        y: input logic<16>,
+    ) -> logic<15> {
+        let address: logic<18> = ({2'b00, y} << 7) + ({2'b00, y} << 5) + {2'b00, x};
+        return address[14:0];
+    }
+
+    always_ff {
+        if_reset {
+            rx_state             = RxState::Magic0;
+            opcode               = 8'd0;
+            command_bank         = 1'b1;
+            rect_x               = 16'd0;
+            rect_y               = 16'd0;
+            rect_w               = 16'd0;
+            rect_h               = 16'd0;
+            upload_dx            = 16'd0;
+            upload_dy            = 16'd0;
+            upload_format        = 8'd0;
+            palette_index        = 8'd0;
+            palette_red          = 8'd0;
+            palette_green        = 8'd0;
+            palette_channel      = 2'd0;
+            palette_count_low    = 8'd0;
+            palette_entries_left = 16'd0;
+            fill_busy            = 1'b0;
+            fill_bank            = 1'b1;
+            fill_start_x         = 16'd0;
+            fill_x               = 16'd0;
+            fill_y               = 16'd0;
+            fill_end_x           = 16'd0;
+            fill_end_y           = 16'd0;
+            fill_color           = 8'd0;
+            pixel_we             = 1'b0;
+            pixel_bank           = 1'b0;
+            pixel_addr           = 15'd0;
+            pixel_data           = 8'd0;
+            palette_we           = 1'b0;
+            palette_addr         = 8'd0;
+            palette_data         = 24'd0;
+            present_toggle       = 1'b0;
+            completed_bank       = 1'b0;
+            received_frame_id    = 8'd0;
+        } else {
+            pixel_we   = 1'b0;
+            palette_we = 1'b0;
+
+            if fill_busy {
+                pixel_we   = 1'b1;
+                pixel_bank = fill_bank;
+                pixel_addr = framebuffer_address(fill_x, fill_y);
+                pixel_data = fill_color;
+                if fill_x + 16'd1 >= fill_end_x {
+                    fill_x = fill_start_x;
+                    if fill_y + 16'd1 >= fill_end_y {
+                        fill_busy = 1'b0;
+                    } else {
+                        fill_y += 16'd1;
+                    }
+                } else {
+                    fill_x += 16'd1;
+                }
+            }
+
+            if packet_start {
+                if fill_busy {
+                    rx_state = RxState::Ignore;
+                } else {
+                    rx_state = RxState::Magic0;
+                }
+                command_bank = back_bank;
+            }
+
+            if byte_valid {
+                case rx_state {
+                    RxState::Magic0: {
+                        if byte_data == 8'h47 {
+                            rx_state = RxState::Magic1;
+                        } else {
+                            rx_state = RxState::Magic0;
+                        }
+                    }
+                    RxState::Magic1: {
+                        if byte_data == 8'h50 {
+                            rx_state = RxState::Opcode;
+                        } else {
+                            rx_state = RxState::Magic0;
+                        }
+                    }
+                    RxState::Opcode: {
+                        opcode = byte_data;
+                        case byte_data {
+                            OP_CLEAR      : rx_state = RxState::ClearColor;
+                            OP_FILL_RECT  : rx_state = RxState::XLo;
+                            OP_UPLOAD_RECT: rx_state = RxState::XLo;
+                            OP_SET_PALETTE: rx_state = RxState::PaletteStart;
+                            OP_PRESENT    : rx_state = RxState::PresentId;
+                            default       : rx_state = RxState::Ignore;
+                        }
+                    }
+                    RxState::ClearColor: {
+                        fill_bank    = command_bank;
+                        fill_start_x = 16'd0;
+                        fill_x       = 16'd0;
+                        fill_y       = 16'd0;
+                        fill_end_x   = FRAME_W;
+                        fill_end_y   = FRAME_H;
+                        fill_color   = byte_data;
+                        fill_busy    = 1'b1;
+                        rx_state     = RxState::Ignore;
+                    }
+                    RxState::XLo: {
+                        rect_x[7:0] = byte_data;
+                        rx_state    = RxState::XHi;
+                    }
+                    RxState::XHi: {
+                        rect_x[15:8] = byte_data;
+                        rx_state     = RxState::YLo;
+                    }
+                    RxState::YLo: {
+                        rect_y[7:0] = byte_data;
+                        rx_state    = RxState::YHi;
+                    }
+                    RxState::YHi: {
+                        rect_y[15:8] = byte_data;
+                        rx_state     = RxState::WLo;
+                    }
+                    RxState::WLo: {
+                        rect_w[7:0] = byte_data;
+                        rx_state    = RxState::WHi;
+                    }
+                    RxState::WHi: {
+                        rect_w[15:8] = byte_data;
+                        rx_state     = RxState::HLo;
+                    }
+                    RxState::HLo: {
+                        rect_h[7:0] = byte_data;
+                        rx_state    = RxState::HHi;
+                    }
+                    RxState::HHi: {
+                        rect_h[15:8] = byte_data;
+                        if opcode == OP_FILL_RECT {
+                            rx_state = RxState::RectColor;
+                        } else {
+                            rx_state = RxState::UploadFormat;
+                        }
+                    }
+                    RxState::RectColor: {
+                        if (rect_w != 16'd0) && (rect_h != 16'd0) && (rect_x <: FRAME_W) && (rect_y <: FRAME_H)
+                            && (rect_clip_x >: rect_x) && (rect_clip_y >: rect_y) {
+                            fill_bank    = command_bank;
+                            fill_start_x = rect_x;
+                            fill_x       = rect_x;
+                            fill_y       = rect_y;
+                            fill_end_x   = rect_clip_x;
+                            fill_end_y   = rect_clip_y;
+                            fill_color   = byte_data;
+                            fill_busy    = 1'b1;
+                        }
+                        rx_state = RxState::Ignore;
+                    }
+                    RxState::UploadFormat: {
+                        upload_format = byte_data;
+                        upload_dx     = 16'd0;
+                        upload_dy     = 16'd0;
+                        if (rect_w == 16'd0) || (rect_h == 16'd0) {
+                            rx_state = RxState::Ignore;
+                        } else {
+                            rx_state = RxState::UploadData;
+                        }
+                    }
+                    RxState::UploadData: {
+                        if (upload_format == 8'd0) && (rect_x + upload_dx <: FRAME_W)
+                            && (rect_y + upload_dy <: FRAME_H) {
+                            pixel_we   = 1'b1;
+                            pixel_bank = command_bank;
+                            pixel_addr = framebuffer_address(rect_x + upload_dx, rect_y + upload_dy);
+                            pixel_data = byte_data;
+                        }
+                        if upload_dx + 16'd1 >= rect_w {
+                            upload_dx = 16'd0;
+                            if upload_dy + 16'd1 >= rect_h {
+                                rx_state = RxState::Ignore;
+                            } else {
+                                upload_dy += 16'd1;
+                            }
+                        } else {
+                            upload_dx += 16'd1;
+                        }
+                    }
+                    RxState::PaletteStart: {
+                        palette_index = byte_data;
+                        rx_state      = RxState::PaletteCountLo;
+                    }
+                    RxState::PaletteCountLo: {
+                        palette_count_low = byte_data;
+                        rx_state          = RxState::PaletteCountHi;
+                    }
+                    RxState::PaletteCountHi: {
+                        palette_entries_left = {byte_data, palette_count_low};
+                        palette_channel      = 2'd0;
+                        if {byte_data, palette_count_low} == 16'd0 {
+                            rx_state = RxState::Ignore;
+                        } else {
+                            rx_state = RxState::PaletteData;
+                        }
+                    }
+                    RxState::PaletteData: {
+                        case palette_channel {
+                            2'd0: {
+                                palette_red     = byte_data;
+                                palette_channel = 2'd1;
+                            }
+                            2'd1: {
+                                palette_green   = byte_data;
+                                palette_channel = 2'd2;
+                            }
+                            default: {
+                                palette_we      = 1'b1;
+                                palette_addr    = palette_index;
+                                palette_data    = {palette_red, palette_green, byte_data};
+                                palette_channel = 2'd0;
+                                if palette_entries_left == 16'd1 {
+                                    palette_entries_left = 16'd0;
+                                    rx_state             = RxState::Ignore;
+                                } else {
+                                    palette_entries_left -= 16'd1;
+                                    palette_index        += 8'd1;
+                                }
+                            }
+                        }
+                    }
+                    RxState::PresentId: {
+                        received_frame_id = byte_data;
+                        completed_bank    = command_bank;
+                        present_toggle    = ~present_toggle;
+                        rx_state          = RxState::Ignore;
+                    }
+                    default: rx_state = RxState::Ignore;
+                }
+            }
+        }
+    }
+}

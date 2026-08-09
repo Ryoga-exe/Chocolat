@@ -1,0 +1,314 @@
+/// Graphics core (Tang Nano 9K)
+module top (
+    clk       : input  'sys   clock   ,
+    rst       : input  'sys   reset   ,
+    link_sclk : input  'sys   logic   ,
+    link_mosi : input  'sys   logic   ,
+    link_cs_n : input  'sys   logic   ,
+    tmds_clk_n: output 'pixel logic   ,
+    tmds_clk_p: output 'pixel logic   ,
+    tmds_d_n  : output 'fast  logic<3>,
+    tmds_d_p  : output 'fast  logic<3>,
+) {
+    var clk_5x   : 'fast  clock;
+    var pixel_clk: 'pixel clock;
+    var pll_lock : 'fast  logic;
+
+    unsafe (cdc) {
+        inst u_pll: gowin_rpll ( clkin: clk, clkout: clk_5x, lock: pll_lock );
+    }
+
+    let divider_rst: 'fast reset = pll_lock;
+    unsafe (cdc) {
+        inst u_clkdiv: gowin_clkdiv ( hclkin: clk_5x, rst: divider_rst, clkout: pixel_clk );
+    }
+
+    var pixel_reset_shift: 'pixel logic<4>;
+    // Assert when the board reset is active or the PLL is unlocked; release after four
+    // stable pixel-clock edges.
+    unsafe (cdc) {
+        let pixel_rst_request: 'pixel reset = rst && pll_lock;
+        always_ff (pixel_clk, pixel_rst_request) {
+            if_reset {
+                pixel_reset_shift = 4'b0000;
+            } else {
+                pixel_reset_shift = {pixel_reset_shift[2:0], 1'b1};
+            }
+        }
+    }
+    let pixel_rst: 'pixel reset = pixel_reset_shift[3];
+
+    var pixel_we      : 'sys logic    ;
+    var pixel_bank    : 'sys logic    ;
+    var pixel_addr    : 'sys logic<15>;
+    var pixel_data    : 'sys logic<8> ;
+    var palette_we    : 'sys logic    ;
+    var palette_addr  : 'sys logic<8> ;
+    var palette_data  : 'sys logic<24>;
+    var present_toggle: 'sys logic    ;
+    var completed_bank: 'sys logic    ;
+
+    var front_bank         : 'pixel logic   ;
+    var front_bank_sys_sync: 'sys   logic<2>;
+    unsafe (cdc) {
+        always_ff (clk, rst) {
+            if_reset {
+                front_bank_sys_sync = 2'b00;
+            } else {
+                front_bank_sys_sync = {front_bank_sys_sync[0], front_bank};
+            }
+        }
+    }
+    let back_bank: 'sys logic = ~front_bank_sys_sync[1];
+
+    inst u_rx: gpu_command_rx (
+        clk                 ,
+        rst                 ,
+        link_sclk           ,
+        link_mosi           ,
+        link_cs_n           ,
+        back_bank           ,
+        pixel_we            ,
+        pixel_bank          ,
+        pixel_addr          ,
+        pixel_data          ,
+        palette_we          ,
+        palette_addr        ,
+        palette_data        ,
+        present_toggle      ,
+        completed_bank      ,
+        received_frame_id: _,
+        draw_busy        : _,
+    );
+
+    var video_x     : 'pixel logic<10>;
+    var video_y     : 'pixel logic<10>;
+    var video_active: 'pixel logic    ;
+    var video_hsync : 'pixel logic    ;
+    var video_vsync : 'pixel logic    ;
+    var vblank_start: 'pixel logic    ;
+
+    inst u_timing: video_timing_640x480 (
+        clk         : pixel_clk   ,
+        rst         : pixel_rst   ,
+        x           : video_x     ,
+        y           : video_y     ,
+        active      : video_active,
+        hsync       : video_hsync ,
+        vsync       : video_vsync ,
+        vblank_start              ,
+    );
+
+    // 160 x 120 INDEX8 framebuffer enlarged 4x in each direction.
+    let source_x      : 'pixel logic<8>  = video_x[9:2];
+    let source_y      : 'pixel logic<7>  = video_y[8:2];
+    let read_addr_calc: 'pixel logic<15> = ({8'd0, source_y} << 7) + ({8'd0, source_y} << 5) + {7'd0, source_x};
+    let read_addr     : 'pixel logic<15> = case video_active {
+        1'b1   : read_addr_calc,
+        default: 15'd0,
+    };
+
+    var fb0_data: 'pixel logic<8>;
+    var fb1_data: 'pixel logic<8>;
+    inst u_fb0: framebuffer_dp (
+        wr_clk : clk                    ,
+        wr_en  : pixel_we && !pixel_bank,
+        wr_addr: pixel_addr             ,
+        wr_data: pixel_data             ,
+        rd_clk : pixel_clk              ,
+        rd_addr: read_addr              ,
+        rd_data: fb0_data               ,
+    );
+    inst u_fb1: framebuffer_dp (
+        wr_clk : clk                   ,
+        wr_en  : pixel_we && pixel_bank,
+        wr_addr: pixel_addr            ,
+        wr_data: pixel_data            ,
+        rd_clk : pixel_clk             ,
+        rd_addr: read_addr             ,
+        rd_data: fb1_data              ,
+    );
+
+    // PRESENT crosses to the pixel domain and swaps only at vertical blank.
+    var present_sync       : 'pixel logic<3>;
+    var completed_bank_sync: 'pixel logic<2>;
+    var event_wait         : 'pixel logic   ;
+    var pending_swap       : 'pixel logic   ;
+    var pending_bank       : 'pixel logic   ;
+    var have_frame         : 'pixel logic   ;
+
+    unsafe (cdc) {
+        always_ff (pixel_clk, pixel_rst) {
+            if_reset {
+                present_sync        = 3'b000;
+                completed_bank_sync = 2'b00;
+                event_wait          = 1'b0;
+                pending_swap        = 1'b0;
+                pending_bank        = 1'b0;
+                front_bank          = 1'b0;
+                have_frame          = 1'b0;
+            } else {
+                present_sync        = {present_sync[1:0], present_toggle};
+                completed_bank_sync = {completed_bank_sync[0], completed_bank};
+
+                if present_sync[1] ^ present_sync[2] {
+                    event_wait = 1'b1;
+                }
+                if event_wait {
+                    pending_bank = completed_bank_sync[1];
+                    pending_swap = 1'b1;
+                    event_wait   = 1'b0;
+                }
+                if vblank_start && pending_swap {
+                    front_bank   = pending_bank;
+                    pending_swap = 1'b0;
+                    have_frame   = 1'b1;
+                }
+            }
+        }
+    }
+
+    let framebuffer_index: 'pixel logic<8> = case front_bank {
+        1'b1   : fb1_data,
+        default: fb0_data,
+    };
+    var palette_rgb: 'pixel logic<24>;
+
+    inst u_palette: palette_dp (
+        wr_clk : clk              ,
+        wr_en  : palette_we       ,
+        wr_addr: palette_addr     ,
+        wr_data: palette_data     ,
+        rd_clk : pixel_clk        ,
+        rd_addr: framebuffer_index,
+        rd_data: palette_rgb      ,
+    );
+
+    // Align timing controls with framebuffer and palette RAM latency.
+    var active_d1: 'pixel logic;
+    var active_d2: 'pixel logic;
+    var active_d3: 'pixel logic;
+    var hsync_d1 : 'pixel logic;
+    var hsync_d2 : 'pixel logic;
+    var hsync_d3 : 'pixel logic;
+    var vsync_d1 : 'pixel logic;
+    var vsync_d2 : 'pixel logic;
+    var vsync_d3 : 'pixel logic;
+
+    always_ff (pixel_clk, pixel_rst) {
+        if_reset {
+            active_d1 = 1'b0;
+            active_d2 = 1'b0;
+            active_d3 = 1'b0;
+            hsync_d1  = 1'b1;
+            hsync_d2  = 1'b1;
+            hsync_d3  = 1'b1;
+            vsync_d1  = 1'b1;
+            vsync_d2  = 1'b1;
+            vsync_d3  = 1'b1;
+        } else {
+            active_d1 = video_active;
+            active_d2 = active_d1;
+            active_d3 = active_d2;
+            hsync_d1  = video_hsync;
+            hsync_d2  = hsync_d1;
+            hsync_d3  = hsync_d2;
+            vsync_d1  = video_vsync;
+            vsync_d2  = vsync_d1;
+            vsync_d3  = vsync_d2;
+        }
+    }
+
+    let rgb_to_tmds: 'pixel logic<24> = case have_frame {
+        1'b1   : palette_rgb,
+        default: 24'h102040,
+    };
+    var tmds_blue : 'pixel logic<10>;
+    var tmds_green: 'pixel logic<10>;
+    var tmds_red  : 'pixel logic<10>;
+
+    inst u_tmds_b: tmds_encoder (
+        clk : pixel_clk           ,
+        rst : pixel_rst           ,
+        de  : active_d3           ,
+        ctrl: {vsync_d3, hsync_d3},
+        din : rgb_to_tmds[7:0]    ,
+        dout: tmds_blue           ,
+    );
+    inst u_tmds_g: tmds_encoder (
+        clk : pixel_clk        ,
+        rst : pixel_rst        ,
+        de  : active_d3        ,
+        ctrl: 2'b00            ,
+        din : rgb_to_tmds[15:8],
+        dout: tmds_green       ,
+    );
+    inst u_tmds_r: tmds_encoder (
+        clk : pixel_clk         ,
+        rst : pixel_rst         ,
+        de  : active_d3         ,
+        ctrl: 2'b00             ,
+        din : rgb_to_tmds[23:16],
+        dout: tmds_red          ,
+    );
+
+    var tmds_serial: 'fast logic<3>;
+    // Gowin OSER10 exposes an active-high reset regardless of Veryl's project
+    // reset polarity.
+    let serializer_rst: 'pixel logic = !pixel_rst;
+    unsafe (cdc) {
+        inst u_ser_b: $sv::OSER10 (
+            Q    : tmds_serial[0],
+            D0   : tmds_blue[0]  ,
+            D1   : tmds_blue[1]  ,
+            D2   : tmds_blue[2]  ,
+            D3   : tmds_blue[3]  ,
+            D4   : tmds_blue[4]  ,
+            D5   : tmds_blue[5]  ,
+            D6   : tmds_blue[6]  ,
+            D7   : tmds_blue[7]  ,
+            D8   : tmds_blue[8]  ,
+            D9   : tmds_blue[9]  ,
+            PCLK : pixel_clk     ,
+            FCLK : clk_5x        ,
+            RESET: serializer_rst,
+        );
+        inst u_ser_g: $sv::OSER10 (
+            Q    : tmds_serial[1],
+            D0   : tmds_green[0] ,
+            D1   : tmds_green[1] ,
+            D2   : tmds_green[2] ,
+            D3   : tmds_green[3] ,
+            D4   : tmds_green[4] ,
+            D5   : tmds_green[5] ,
+            D6   : tmds_green[6] ,
+            D7   : tmds_green[7] ,
+            D8   : tmds_green[8] ,
+            D9   : tmds_green[9] ,
+            PCLK : pixel_clk     ,
+            FCLK : clk_5x        ,
+            RESET: serializer_rst,
+        );
+        inst u_ser_r: $sv::OSER10 (
+            Q    : tmds_serial[2],
+            D0   : tmds_red[0]   ,
+            D1   : tmds_red[1]   ,
+            D2   : tmds_red[2]   ,
+            D3   : tmds_red[3]   ,
+            D4   : tmds_red[4]   ,
+            D5   : tmds_red[5]   ,
+            D6   : tmds_red[6]   ,
+            D7   : tmds_red[7]   ,
+            D8   : tmds_red[8]   ,
+            D9   : tmds_red[9]   ,
+            PCLK : pixel_clk     ,
+            FCLK : clk_5x        ,
+            RESET: serializer_rst,
+        );
+    }
+
+    inst u_clk_buf  : $sv::ELVDS_OBUF ( I: pixel_clk, O: tmds_clk_p, OB: tmds_clk_n );
+    inst u_data0_buf: $sv::ELVDS_OBUF ( I: tmds_serial[0], O: tmds_d_p[0], OB: tmds_d_n[0] );
+    inst u_data1_buf: $sv::ELVDS_OBUF ( I: tmds_serial[1], O: tmds_d_p[1], OB: tmds_d_n[1] );
+    inst u_data2_buf: $sv::ELVDS_OBUF ( I: tmds_serial[2], O: tmds_d_p[2], OB: tmds_d_n[2] );
+}

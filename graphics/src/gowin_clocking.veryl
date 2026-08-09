@@ -1,0 +1,85 @@
+/*
+ * The Gowin rPLL and CLKDIV parameters are based on Sipeed's Tang Nano 9K
+ * HDMI reference project:
+ * https://github.com/sipeed/TangNano-9K-example
+ *
+ * The wrappers themselves are implemented in Veryl. The rPLL and CLKDIV
+ * primitives are provided by the Gowin device libraries and are not included
+ * in this project.
+ */
+
+/// Tang Nano 9K PLL: 27 MHz input to 126 MHz TMDS serializer clock.
+module gowin_rpll (
+    clkin : input  'src clock,
+    clkout: output 'dst clock,
+    lock  : output 'dst logic,
+) {
+    var unused_p : 'dst logic;
+    var unused_d : 'dst logic;
+    var unused_d3: 'dst logic;
+
+    unsafe (cdc) {
+        inst u_pll: $sv::rPLL #(
+            FCLKIN          : "27"      ,
+            DYN_IDIV_SEL    : "false"   ,
+            IDIV_SEL        : 2         ,
+            DYN_FBDIV_SEL   : "false"   ,
+            FBDIV_SEL       : 13        ,
+            DYN_ODIV_SEL    : "false"   ,
+            ODIV_SEL        : 4         ,
+            PSDA_SEL        : "0000"    ,
+            DYN_DA_EN       : "true"    ,
+            DUTYDA_SEL      : "1000"    ,
+            CLKOUT_FT_DIR   : 1'b1      ,
+            CLKOUTP_FT_DIR  : 1'b1      ,
+            CLKOUT_DLY_STEP : 0         ,
+            CLKOUTP_DLY_STEP: 0         ,
+            CLKFB_SEL       : "internal",
+            CLKOUT_BYPASS   : "false"   ,
+            CLKOUTP_BYPASS  : "false"   ,
+            CLKOUTD_BYPASS  : "false"   ,
+            DYN_SDIV_SEL    : 2         ,
+            CLKOUTD_SRC     : "CLKOUT"  ,
+            CLKOUTD3_SRC    : "CLKOUT"  ,
+            DEVICE          : "GW1NR-9C",
+        ) (
+            CLKOUT  : clkout   ,
+            LOCK    : lock     ,
+            CLKOUTP : unused_p ,
+            CLKOUTD : unused_d ,
+            CLKOUTD3: unused_d3,
+            RESET   : 1'b0     ,
+            RESET_P : 1'b0     ,
+            CLKIN   : clkin    ,
+            CLKFB   : 1'b0     ,
+            FBDSEL  : 6'b0     ,
+            IDSEL   : 6'b0     ,
+            ODSEL   : 6'b0     ,
+            PSDA    : 4'b0     ,
+            DUTYDA  : 4'b0     ,
+            FDLY    : 4'b0     ,
+        );
+    }
+}
+
+/// Tang Nano 9K clock divider: 126 MHz to 25.2 MHz pixel clock.
+module gowin_clkdiv (
+    hclkin: input  'src clock,
+    rst   : input  'src reset,
+    clkout: output 'dst clock,
+) {
+    // CLKDIV is a raw SystemVerilog primitive with a fixed active-low reset.
+    let primitive_resetn: 'src reset_async_low = rst;
+
+    unsafe (cdc) {
+        inst u_divider: $sv::CLKDIV #(
+            DIV_MODE: "5"    ,
+            GSREN   : "false",
+        ) (
+            CLKOUT: clkout          ,
+            HCLKIN: hclkin          ,
+            RESETN: primitive_resetn,
+            CALIB : 1'b0            ,
+        );
+    }
+}
