@@ -1,0 +1,306 @@
+module graphic_test #(
+    param HALF_PERIOD_CYCLES: logic<16> = 16'd2     ,
+    param INITIAL_GAP_CYCLES: logic<32> = 32'd100000,
+    param SHORT_GAP_CYCLES  : logic<32> = 32'd5000  ,
+    param CLEAR_GAP_CYCLES  : logic<32> = 32'd30000 ,
+    param FRAME_GAP_CYCLES  : logic<32> = 32'd600000,
+) (
+    clk      : input  clock,
+    rst      : input  reset,
+    link_sclk: output logic,
+    link_mosi: output logic,
+    link_cs_n: output logic,
+    activity : output logic,
+) {
+    enum PacketKind: logic<3> {
+        Palette,
+        Clear,
+        Fill1,
+        Fill2,
+        Upload,
+        Present,
+    }
+
+    enum TxState: logic {
+        Gap,
+        Send,
+    }
+
+    var state        : TxState       ;
+    var packet_kind  : PacketKind    ;
+    var gap_count    : logic     <32>;
+    var gap_target   : logic     <32>;
+    var byte_index   : logic     <16>;
+    var packet_length: logic     <16>;
+    var bit_index    : logic     <3> ;
+    var half_count   : logic     <16>;
+    var current_byte : logic     <8> ;
+    var frame_id     : logic     <8> ;
+
+    function packet_length_for (
+        kind: input PacketKind,
+    ) -> logic<16> {
+        case kind {
+            PacketKind::Palette: return 16'd54;
+            PacketKind::Clear  : return 16'd4;
+            PacketKind::Fill1  : return 16'd12;
+            PacketKind::Fill2  : return 16'd12;
+            PacketKind::Upload : return 16'd1036;
+            PacketKind::Present: return 16'd4;
+            default            : return 16'd4;
+        }
+    }
+
+    function demo_palette (
+        index: input logic<8>,
+    ) -> logic<24> {
+        case index {
+            8'd0   : return 24'h000000;
+            8'd1   : return 24'h102040;
+            8'd2   : return 24'hf0f0f0;
+            8'd3   : return 24'hffd040;
+            8'd4   : return 24'he04040;
+            8'd5   : return 24'h40c0e0;
+            8'd6   : return 24'h40d060;
+            8'd7   : return 24'hd060d0;
+            8'd8   : return 24'hff8030;
+            8'd9   : return 24'h3050d0;
+            8'd10  : return 24'h80e0ff;
+            8'd11  : return 24'h80ff80;
+            8'd12  : return 24'hffff80;
+            8'd13  : return 24'hff80a0;
+            8'd14  : return 24'ha080ff;
+            8'd15  : return 24'hffffff;
+            default: return 24'h000000;
+        }
+    }
+
+    function upload_pixel (
+        x    : input logic<5>,
+        y    : input logic<5>,
+        frame: input logic<8>,
+    ) -> logic<8> {
+        let shade: logic<3> = {x[4] ^ y[4] ^ frame[3], x[3] ^ frame[4], y[3] ^ frame[5],};
+        return 8'd8 + {5'd0, shade};
+    }
+
+    function packet_byte (
+        kind : input PacketKind    ,
+        index: input logic     <16>,
+        frame: input logic     <8> ,
+    ) -> logic<8> {
+        let moving_x: logic<16> = 16'd10 + {10'd0, frame[5:0]};
+        let moving_y: logic<16> = 16'd55 + {11'd0, frame[4:0]};
+
+        if index == 16'd0 {
+            return 8'h47;
+        } else if index == 16'd1 {
+            return 8'h50;
+        }
+
+        case kind {
+            PacketKind::Palette: {
+                if index == 16'd2 {
+                    return 8'h04;
+                } else if index == 16'd3 {
+                    return 8'd0;
+                } else if index == 16'd4 {
+                    return 8'd16;
+                } else if index == 16'd5 {
+                    return 8'd0;
+                } else {
+                    let data_index        : logic<16> = index - 16'd6;
+                    let palette_index_wide: logic<16> = data_index / 16'd3;
+                    let palette_index     : logic<8>  = palette_index_wide[7:0];
+                    let channel_wide      : logic<16> = data_index - palette_index_wide * 16'd3;
+                    let channel           : logic<2>  = channel_wide[1:0];
+                    let rgb               : logic<24> = demo_palette(palette_index);
+                    case channel {
+                        2'd0   : return rgb[23:16];
+                        2'd1   : return rgb[15:8];
+                        default: return rgb[7:0];
+                    }
+                }
+            }
+            PacketKind::Clear: {
+                if index == 16'd2 {
+                    return 8'h01;
+                } else {
+                    return 8'd1;
+                }
+            }
+            PacketKind::Fill1: {
+                if index == 16'd2 {
+                    return 8'h02;
+                }
+                case index {
+                    16'd3  : return moving_x[7:0];
+                    16'd4  : return moving_x[15:8];
+                    16'd5  : return 8'd20;
+                    16'd6  : return 8'd0;
+                    16'd7  : return 8'd40;
+                    16'd8  : return 8'd0;
+                    16'd9  : return 8'd30;
+                    16'd10 : return 8'd0;
+                    default: return 8'd4;
+                }
+            }
+            PacketKind::Fill2: {
+                if index == 16'd2 {
+                    return 8'h02;
+                }
+                case index {
+                    16'd3  : return 8'd30;
+                    16'd4  : return 8'd0;
+                    16'd5  : return moving_y[7:0];
+                    16'd6  : return moving_y[15:8];
+                    16'd7  : return 8'd60;
+                    16'd8  : return 8'd0;
+                    16'd9  : return 8'd18;
+                    16'd10 : return 8'd0;
+                    default: return 8'd6;
+                }
+            }
+            PacketKind::Upload: {
+                if index == 16'd2 {
+                    return 8'h03;
+                }
+                case index {
+                    16'd3  : return 8'd112;
+                    16'd4  : return 8'd0;
+                    16'd5  : return 8'd78;
+                    16'd6  : return 8'd0;
+                    16'd7  : return 8'd32;
+                    16'd8  : return 8'd0;
+                    16'd9  : return 8'd32;
+                    16'd10 : return 8'd0;
+                    16'd11 : return 8'd0;
+                    default: {
+                        let upload_index: logic<16> = index - 16'd12;
+                        return upload_pixel(upload_index[4:0], upload_index[9:5], frame);
+                    }
+                }
+            }
+            PacketKind::Present: {
+                if index == 16'd2 {
+                    return 8'h05;
+                } else {
+                    return frame;
+                }
+            }
+            default: return 8'h00;
+        }
+    }
+
+    function next_packet (
+        kind: input PacketKind,
+    ) -> PacketKind {
+        case kind {
+            PacketKind::Palette: return PacketKind::Clear;
+            PacketKind::Clear  : return PacketKind::Fill1;
+            PacketKind::Fill1  : return PacketKind::Fill2;
+            PacketKind::Fill2  : return PacketKind::Upload;
+            PacketKind::Upload : return PacketKind::Present;
+            default            : return PacketKind::Clear;
+        }
+    }
+
+    function packet_byte_msb (
+        kind : input PacketKind    ,
+        index: input logic     <16>,
+        frame: input logic     <8> ,
+    ) -> logic {
+        let value: logic<8> = packet_byte(kind, index, frame);
+        return value[7];
+    }
+
+    function gap_after (
+        kind: input PacketKind,
+    ) -> logic<32> {
+        case kind {
+            PacketKind::Clear  : return CLEAR_GAP_CYCLES;
+            PacketKind::Present: return FRAME_GAP_CYCLES;
+            default            : return SHORT_GAP_CYCLES;
+        }
+    }
+
+    always_ff {
+        if_reset {
+            state         = TxState::Gap;
+            packet_kind   = PacketKind::Palette;
+            gap_count     = 32'd0;
+            gap_target    = INITIAL_GAP_CYCLES;
+            byte_index    = 16'd0;
+            packet_length = 16'd0;
+            bit_index     = 3'd7;
+            half_count    = 16'd0;
+            current_byte  = 8'h47;
+            frame_id      = 8'd0;
+            link_sclk     = 1'b0;
+            link_mosi     = 1'b0;
+            link_cs_n     = 1'b1;
+            activity      = 1'b0;
+        } else {
+            case state {
+                TxState::Gap: {
+                    link_sclk = 1'b0;
+                    link_cs_n = 1'b1;
+                    link_mosi = 1'b0;
+                    activity  = 1'b0;
+                    if gap_count >= gap_target {
+                        gap_count     = 32'd0;
+                        byte_index    = 16'd0;
+                        packet_length = packet_length_for(packet_kind);
+                        bit_index     = 3'd7;
+                        half_count    = 16'd0;
+                        current_byte  = packet_byte(packet_kind, 16'd0, frame_id);
+                        link_mosi     = packet_byte_msb(packet_kind, 16'd0, frame_id);
+                        link_cs_n     = 1'b0;
+                        activity      = 1'b1;
+                        state         = TxState::Send;
+                    } else {
+                        gap_count += 32'd1;
+                    }
+                }
+                TxState::Send: {
+                    activity = 1'b1;
+                    if half_count == HALF_PERIOD_CYCLES - 16'd1 {
+                        half_count = 16'd0;
+                        if !link_sclk {
+                            link_sclk = 1'b1;
+                        } else {
+                            link_sclk = 1'b0;
+                            if bit_index == 3'd0 {
+                                if byte_index + 16'd1 >= packet_length {
+                                    link_cs_n  = 1'b1;
+                                    link_mosi  = 1'b0;
+                                    activity   = 1'b0;
+                                    gap_count  = 32'd0;
+                                    gap_target = gap_after(packet_kind);
+                                    if packet_kind == PacketKind::Present {
+                                        frame_id    += 8'd1;
+                                        packet_kind =  PacketKind::Clear;
+                                    } else {
+                                        packet_kind = next_packet(packet_kind);
+                                    }
+                                    state = TxState::Gap;
+                                } else {
+                                    byte_index   += 16'd1;
+                                    bit_index    =  3'd7;
+                                    current_byte =  packet_byte(packet_kind, byte_index + 16'd1, frame_id);
+                                    link_mosi    =  packet_byte_msb(packet_kind, byte_index + 16'd1, frame_id);
+                                }
+                            } else {
+                                bit_index -= 3'd1;
+                                link_mosi =  current_byte[bit_index - 1'b1];
+                            }
+                        }
+                    } else {
+                        half_count += 16'd1;
+                    }
+                }
+                default: state = TxState::Gap;
+            }
+        }
+    }
+}

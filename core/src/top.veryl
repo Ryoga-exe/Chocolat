@@ -1,0 +1,14 @@
+module top (
+    clk         : input  clock,
+    rst         : input  reset,
+    link_sclk   : output logic,
+    link_mosi   : output logic,
+    link_cs_n   : output logic,
+    status_led_n: output logic,
+) {
+    var activity: logic;
+
+    inst u_tx: graphic_test ( clk, rst, link_sclk, link_mosi, link_cs_n, activity );
+
+    assign status_led_n = ~activity;
+}
