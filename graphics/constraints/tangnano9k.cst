@@ -1,0 +1,23 @@
+// Tang Nano 9K (GW1NR-LV9QN88PC6/I5)
+IO_LOC "clk" 52;
+IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "rst" 4;
+IO_PORT "rst" PULL_MODE=UP;
+
+// Link from Tang Nano 20K.
+IO_LOC "link_sclk" 25;
+IO_PORT "link_sclk" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "link_mosi" 26;
+IO_PORT "link_mosi" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "link_cs_n" 27;
+IO_PORT "link_cs_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+// Onboard HDMI connector.
+IO_LOC "tmds_d_p[0]" 71,70;
+IO_PORT "tmds_d_p[0]" PULL_MODE=NONE DRIVE=8;
+IO_LOC "tmds_d_p[1]" 73,72;
+IO_PORT "tmds_d_p[1]" PULL_MODE=NONE DRIVE=8;
+IO_LOC "tmds_d_p[2]" 75,74;
+IO_PORT "tmds_d_p[2]" PULL_MODE=NONE DRIVE=8;
+IO_LOC "tmds_clk_p" 69,68;
+IO_PORT "tmds_clk_p" PULL_MODE=NONE DRIVE=8;
