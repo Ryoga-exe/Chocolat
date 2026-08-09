@@ -7,8 +7,6 @@ set filelist  [file join $project_dir "graphics.f"]
 set cst [file join $project_dir "constraints" "tangnano9k.cst"]
 set sdc [file join $project_dir "constraints" "tangnano9k.sdc"]
 
-file mkdir $gowin_dir
-
 create_project \
     -name graphics \
     -dir $gowin_dir \

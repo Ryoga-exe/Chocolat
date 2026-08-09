@@ -7,8 +7,6 @@ set filelist  [file join $project_dir "core.f"]
 set cst [file join $project_dir "constraints" "tangnano20k.cst"]
 set sdc [file join $project_dir "constraints" "tangnano20k.sdc"]
 
-file mkdir $gowin_dir
-
 create_project \
     -name core \
     -dir $gowin_dir \
